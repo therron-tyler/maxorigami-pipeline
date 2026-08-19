@@ -51,6 +51,7 @@ flowchart TD
 | 3D structure | C.Origami `predict` | Predict Hi-C-like contact maps (`.npy`) from sequence + ATAC + CTCF |
 | Peak quantification | HOMER branch + `PeaksBigWig` | Manuscript-exact peak calling and quantile normalization |
 | Visualization | `ATACBrowserVizPanel`, tile/ROI viz | Stacked browser figures, TAD tiles, locus ROI panels |
+| Hi-C QC | insulation/CTCF, P(s) decay, replicate concordance | Soundness checks: distance-decay curves, insulation vs CTCF, and within-group replicate agreement (`run_replicate_hic`) |
 
 ## Three ATAC signal representations (important)
 
@@ -77,7 +78,10 @@ MaxOrigami_Pipeline_v1-1/
 ├── maxATAC/                 # prepare / predict / benchmarking shell wrappers (mm10)
 ├── C_origami/               # Corigami_predict_mm10.sh + sbatch wrapper
 ├── TileTrack_Visualizer/    # ATAC_Browser_Viz.py, ATAC_Peak_Barplot.py,
-│                            #   HiC_Lamina_AB_Viz.py, HiC_CTCF_ATAC_Viz_v2.py
+│                            #   HiC_Lamina_AB_Viz.py, HiC_CTCF_ATAC_Viz_v2.py,
+│                            #   HiC_Insulation_CTCF_Viz.py, HiC_DistanceDecay_Ps.py,
+│                            #   quantile_norm_bigwigs.py
+├── assets/                  # NO_SCALES.json — track-scaling preset for the viz steps
 └── Output_CleanupHelpers/   # flatten / prune nested output directories
 ```
 

@@ -170,6 +170,71 @@ process DownsampleGroupBam {
   """
 }
 
+// ── Per-SAMPLE counterparts of CountUsableReads / DownsampleGroupBam ──────────
+// Used to equalize each sample's ATAC depth BEFORE merging (C-Origami/maxATAC
+// authors' recommendation). Separate process names because DSL2 forbids invoking
+// the same process twice in one workflow (the group-level pair runs as stage 2).
+process CountUsableReadsSample {
+  cpus 1
+
+  input:
+    tuple val(sample), path(bam)
+
+  output:
+    tuple val(sample), path(bam), stdout, emit: sample_reads_ch
+
+  script:
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+
+  samtools view -c -q ${params.ds_mapq} -F ${params.ds_exclude_flags} "${bam}"
+  """
+}
+
+process DownsampleSampleBam {
+  publishDir "${params.outdir}/downsample_per_sample", mode: 'copy'
+  cpus 8
+
+  input:
+    tuple val(sample), path(bam), val(n_reads), val(target_reads)
+
+  output:
+    tuple val(sample), path("${sample}.sample_ds.bam"), emit: sample_ds_bam_ch
+
+  script:
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+
+  echo "[ds-sample] sample=${sample} n_reads=${n_reads} target=${target_reads}"
+
+  if [[ ${n_reads} -le ${target_reads} ]]; then
+    echo "[ds-sample] ${sample}: ${n_reads} <= ${target_reads} — passthrough (no downsampling)"
+    cp "${bam}" "${sample}.sample_ds.bam"
+  else
+    prob=\$(python3 - <<PY
+  n=${n_reads}
+  t=${target_reads}
+  print(t/float(n))
+  PY
+  )
+
+    sarg=\$(python3 - <<PY
+  seed=${params.ds_seed}
+  p=float("${'$'}prob")
+  print(f"{seed}.{int(p*1e6):06d}")
+  PY
+  )
+
+    samtools view -@ ${task.cpus} -b -s "\$sarg" "${bam}" | \
+      samtools sort -@ ${task.cpus} -o "${sample}.sample_ds.bam" -
+  fi
+
+  samtools index -@ ${task.cpus} "${sample}.sample_ds.bam"
+  """
+}
+
 process MaxATACPrepare {
   publishDir "${params.outdir}/${sample}/maxatac", mode: 'copy'
   cpus 8
@@ -498,13 +563,21 @@ process BigwigCompare {
   [[ -f "\$ATAC_A" ]] || { echo "[error] ATAC not found: \$ATAC_A"; exit 1; }
   [[ -f "\$ATAC_B" ]] || { echo "[error] ATAC not found: \$ATAC_B"; exit 1; }
 
-  bigwigCompare \\
-    -b1 "\$ATAC_A" \\
-    -b2 "\$ATAC_B" \\
-    --operation log2 \\
-    --pseudocount 1 \\
-    -p ${task.cpus} \\
-    -o "${sample_a}_vs_${sample_b}.ATAC_log2ratio.bw"
+  # ΔATAC = log2(A/B), but quantile-normalized genome-wide FIRST so a FRiP /
+  # library-complexity difference between conditions (CellTypeB vs CellTypeA) can't
+  # manufacture a pervasive, locus-independent offset. maxATAC RP20M/minmax01
+  # normalizes each sample on its own; two samples with different FRiP still
+  # have different value DISTRIBUTIONS at equal depth, which a naive
+  # bigwigCompare log2 reads as a genome-wide bias. QN matches the two
+  # distributions (preserving per-bin rank) before the ratio.
+  # NOTE: this touches ONLY the comparison/display track. The C-Origami model
+  # inputs are the same maxATAC bigWigs read straight from the prepare dir by
+  # COrigamiPredictChrom — they are NOT modified here and stay in-distribution.
+  python3 ${params.atac_qn_script} \\
+    "\$ATAC_A" "\$ATAC_B" \\
+    "${sample_a}_vs_${sample_b}.ATAC_log2ratio.bw" \\
+    --bin ${params.atac_qn_bin_size} \\
+    --pseudocount ${params.atac_qn_pseudocount}
   """
 }
 
@@ -535,13 +608,14 @@ process BigwigCompareReplicate {
   [[ -f "\$ATAC_A" ]] || { echo "[error] ATAC not found: \$ATAC_A"; exit 1; }
   [[ -f "\$ATAC_B" ]] || { echo "[error] ATAC not found: \$ATAC_B"; exit 1; }
 
-  bigwigCompare \\
-    -b1 "\$ATAC_A" \\
-    -b2 "\$ATAC_B" \\
-    --operation log2 \\
-    --pseudocount 1 \\
-    -p ${task.cpus} \\
-    -o "${sample_a}_vs_${sample_b}.ATAC_log2ratio.bw"
+  # ΔATAC = log2(A/B) with genome-wide quantile normalization first — same
+  # FRiP-robust treatment as the group-level BigwigCompare (see note there).
+  # Model-input tracks are untouched; this is the replicate-QC comparison only.
+  python3 ${params.atac_qn_script} \\
+    "\$ATAC_A" "\$ATAC_B" \\
+    "${sample_a}_vs_${sample_b}.ATAC_log2ratio.bw" \\
+    --bin ${params.atac_qn_bin_size} \\
+    --pseudocount ${params.atac_qn_pseudocount}
   """
 }
 
@@ -811,7 +885,13 @@ n_reps = len(samples)
 if n_reps == 0:
     sys.exit("[corigami-avg] no samples for this (group, chrom)")
 
-rep_dirs = sorted(glob.glob("rep_*"), key=lambda s: int(s.split("_")[1]))
+# Nextflow names staged dirs rep_1, rep_2, ... for multi-element inputs, but a
+# single-replicate group collapses the stageAs wildcard to just "rep_" (empty
+# index). Parse the index tolerantly so n_reps==1 groups don't crash on int('').
+def _rep_idx(s):
+    tail = s.split("_", 1)[1] if "_" in s else ""
+    return int(tail) if tail.isdigit() else 0
+rep_dirs = sorted(glob.glob("rep_*"), key=_rep_idx)
 if len(rep_dirs) != n_reps:
     sys.exit(f"[corigami-avg] {len(rep_dirs)} rep_* dirs but {n_reps} samples — "
              "groupTuple order mismatch")
@@ -885,6 +965,7 @@ process HiCTileVizCompare {
 
   script:
   def sxs_arg = params.hic_viz_also_side_by_side ? '--also-side-by-side' : ''
+  def qn_arg  = params.hic_viz_qn_matrices ? '--qn-matrices' : ''
   """
   set -euo pipefail
   module load ${params.moduleLoad}
@@ -962,6 +1043,7 @@ process HiCTileVizCompare {
     \${FP_ARGS} \${PEAKS_ARGS} \\
     --workers ${task.cpus} --colorbar \\
     ${sxs_arg} \\
+    ${qn_arg} \\
     --output viz_out
   """
 }
@@ -992,6 +1074,7 @@ process HiCTileVizCompareReplicate {
 
   script:
   def sxs_arg = params.hic_viz_also_side_by_side ? '--also-side-by-side' : ''
+  def qn_arg  = params.hic_viz_qn_matrices ? '--qn-matrices' : ''
   """
   set -euo pipefail
   module load ${params.moduleLoad}
@@ -1056,6 +1139,7 @@ process HiCTileVizCompareReplicate {
     \${FP_ARGS} \${PEAKS_ARGS} \\
     --workers ${task.cpus} --colorbar \\
     ${sxs_arg} \\
+    ${qn_arg} \\
     --output viz_out
   """
 }
@@ -1067,14 +1151,19 @@ process HiCTileVizCompareReplicate {
 // hic_viz_roi_start/end_bp at Nextflow evaluation time.
 // -----------------------------------------------------------------------
 
-process HiCTileVizROI {
-  publishDir "${params.outdir}/${params.hic_viz_roi_outdir}/${sample_a}_vs_${sample_b}/${chrom}", mode: 'copy'
-  cpus 4
-  memory '16 GB'
-  time '01:00:00'
+// ── Cross-loci scale standardization: pre-pass ───────────────────────────────
+// HiCROIScaleScan measures each ROI's QN'd Hi-C vmin/vmax and its ATAC/CTCF/ΔATAC
+// window maxima (SAME QN+crop+query as a render, via --scan-scales-out), then
+// HiCROIScaleReduce maxes them into one shared scale that every ROI figure uses.
+// Only runs when params.hic_viz_standardize_scales is true.
+process HiCROIScaleScan {
+  tag "${roi.name}_${chrom}"
+  cpus 2
+  memory '8 GB'
+  time '00:30:00'
 
   input:
-    tuple val(sample_a), val(sample_b), val(chrom),
+    tuple val(roi), val(sample_a), val(sample_b), val(chrom),
           path(origami_a,  stageAs: 'origami_a'),
           path(prep_a,     stageAs: 'prep_a'),
           path(pred_a,     stageAs: 'pred_a'),
@@ -1089,22 +1178,219 @@ process HiCTileVizROI {
           path(peaks_bw_b, stageAs: 'peaks_b.bw')
 
   output:
+    path("${roi.name}.scales.json"), emit: scales
+
+  script:
+  def win             = params.corigami_win as long
+  def roi_start       = roi.start_bp as long
+  def roi_end         = roi.end_bp as long
+  def roi_chrom       = roi.chrom
+  def track_bins_arg  = (params.hic_viz_roi_track_bins ?: 0).toLong() > 0 \
+                        ? "--track-bins ${params.hic_viz_roi_track_bins}" : ""
+  def qn_arg          = params.hic_viz_qn_matrices ? '--qn-matrices' : ''
+  def oe_arg          = params.hic_viz_oe ? '--hic-oe' : ''
+  def roi_cmap        = params.hic_viz_oe ? params.hic_viz_oe_cmap : params.hic_viz_cmap
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+  mamba activate ${params.deeptools_mamba_environment}
+
+  resolve_bw() {
+    local dir="\$1" name="\$2"
+    local flat="\${dir}/\${name}"
+    [[ -f "\$flat" ]] && echo "\$flat" && return 0
+    local stem="\${name%.bw}"
+    local deep="\${dir}/\${stem}/\${name}"
+    [[ -f "\$deep" ]] && echo "\$deep" && return 0
+    local hit
+    hit=\$(find "\$dir" -maxdepth 3 -name "\$name" -print -quit 2>/dev/null || true)
+    if [[ -n "\$hit" ]]; then echo "\$hit" && return 0; fi
+    echo "[error] Could not find \${name} in \${dir}" >&2
+    return 1
+  }
+
+  NPY_A="${origami_a}/${sample_a}/prediction/npy"
+  NPY_B="${origami_b}/${sample_b}/prediction/npy"
+
+  ATAC_A=\$(resolve_bw "${prep_a}" "${sample_a}${params.hic_viz_atac_suffix_a}")
+  ATAC_B=\$(resolve_bw "${prep_b}" "${sample_b}${params.hic_viz_atac_suffix_b}")
+  CTCF_A=\$(resolve_bw "${pred_a}" "${sample_a}${params.hic_viz_ctcf_suffix}")
+  CTCF_B=\$(resolve_bw "${pred_b}" "${sample_b}${params.hic_viz_ctcf_suffix}")
+  if [[ -n "${params.hic_viz_ctcf_override_b ?: ''}" ]]; then
+    CTCF_B="${params.hic_viz_ctcf_override_b}"
+  fi
+
+  [[ -d "\$NPY_A" ]] || { echo "[error] missing \$NPY_A"; exit 1; }
+  [[ -d "\$NPY_B" ]] || { echo "[error] missing \$NPY_B"; exit 1; }
+
+  # resolve the standard C-Origami tile that fully covers this ROI (same logic as
+  # HiCTileVizROI: largest start <= ROI_START that still covers ROI_END)
+  WIN=${win}; ROI_START=${roi_start}; ROI_END=${roi_end}; CHROM=${roi_chrom}
+  TILE_START=-1; TILE_FILE=""
+  for f in "\$NPY_A"/\${CHROM}_*.npy; do
+    [[ -e "\$f" ]] || continue
+    base=\$(basename "\$f"); s=\${base#\${CHROM}_}; s=\${s%.npy}
+    [[ "\$s" =~ ^[0-9]+\$ ]] || continue
+    if (( s <= ROI_START )) && (( s + WIN >= ROI_END )) && (( s > TILE_START )); then
+      TILE_START=\$s; TILE_FILE="\$base"
+    fi
+  done
+  if [[ -z "\$TILE_FILE" || "\$TILE_START" -lt 0 ]]; then
+    echo "[error] no C-Origami tile in \$NPY_A covers \${CHROM}:\${ROI_START}-\${ROI_END}" >&2
+    exit 1
+  fi
+  START_IN_TILE=\$(( ROI_START - TILE_START ))
+  END_IN_TILE=\$(( ROI_END - TILE_START ))
+
+  FP_ARGS=""
+  [[ -s "${fp_a}"       ]] && FP_ARGS+=\" --ctcf-fp-bw ${fp_a}\"
+  [[ -s "${fp_b}"       ]] && FP_ARGS+=\" --ctcf-fp-bw-b ${fp_b}\"
+  [[ -s "${fp_diff_bw}" ]] && FP_ARGS+=\" --ctcf-fp-diff-bw ${fp_diff_bw}\"
+
+  python3 ${params.hic_viz_script} \\
+    --input "\$NPY_A" --input-b "\$NPY_B" \\
+    --pattern "\$TILE_FILE" --tile-width-bp 2097152 \\
+    --start \$START_IN_TILE --end \$END_IN_TILE \\
+    --cmap ${roi_cmap} \\
+    --label-a ${sample_a} --label-b ${sample_b} \\
+    --ctcf-bw "\$CTCF_A" --atac-bw "\$ATAC_A" \\
+    --ctcf-bw-b "\$CTCF_B" --atac-bw-b "\$ATAC_B" \\
+    --atac-diff-bw "${diff_bw}" \\
+    \${FP_ARGS} \\
+    ${track_bins_arg} \\
+    --workers 1 \\
+    ${qn_arg} \\
+    ${oe_arg} \\
+    --scan-scales-out ${roi.name}.scales.json \\
+    --output scan_tmp
+  """
+}
+
+process HiCROIScaleReduce {
+  publishDir "${params.outdir}/${params.hic_viz_roi_outdir}", mode: 'copy'
+  cpus 1
+  memory '2 GB'
+  time '00:10:00'
+
+  input:
+    path(scan_jsons)
+
+  output:
+    path("shared_scales.json"), emit: shared
+
+  script:
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+  mamba activate ${params.deeptools_mamba_environment}
+  python3 - <<'PY'
+import json, glob
+vals = [json.load(open(f)) for f in glob.glob("*.scales.json")]
+assert vals, "HiCROIScaleReduce: no *.scales.json inputs found"
+out = {
+    "vmin":        min(v["vmin"]        for v in vals),
+    "vmax":        max(v["vmax"]        for v in vals),
+    "atac_ymax":   max(v["atac_ymax"]   for v in vals),
+    "ctcf_ymax":   max(v["ctcf_ymax"]   for v in vals),
+    "diff_absmax": max(v["diff_absmax"] for v in vals),
+}
+json.dump(out, open("shared_scales.json", "w"), indent=2)
+print("[reduce] shared scales across %d loci: %s" % (len(vals), out))
+PY
+  """
+}
+
+// -----------------------------------------------------------------------
+// Manual cross-loci scale (bypass the scan/reduce auto-max). When
+// params.hic_viz_manual_scales is true, the shared Hi-C vmin/vmax and the
+// track y-ceilings are taken verbatim from the config instead of being
+// measured from the data. This exists because the auto MAX is dragged up by
+// the brightest locus (Cx3cr1) and by single hot pixels (max ~2x the p99),
+// which washes a dimmer locus (Klf4) down to a fraction of the colorbar.
+// Pinning vmax to a hand-tuned value lets every curated locus read on one
+// common, legible scale. Emits the same shared_scales.json contract that
+// HiCTileVizROI consumes, so no downstream change is needed.
+process HiCScaleManual {
+  publishDir "${params.outdir}/${params.hic_viz_roi_outdir}", mode: 'copy'
+  cpus 1
+  memory '1 GB'
+  time '00:05:00'
+
+  input:
+    val trigger
+
+  output:
+    path("shared_scales.json"), emit: shared
+
+  script:
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+  mamba activate ${params.deeptools_mamba_environment}
+  python3 - <<'PY'
+import json
+out = {
+    "vmin":        float(${params.hic_viz_manual_vmin}),
+    "vmax":        float(${params.hic_viz_manual_vmax}),
+    "atac_ymax":   float(${params.hic_viz_manual_atac_ymax}),
+    "ctcf_ymax":   float(${params.hic_viz_manual_ctcf_ymax}),
+    "diff_absmax": float(${params.hic_viz_manual_diff_absmax}),
+}
+json.dump(out, open("shared_scales.json", "w"), indent=2)
+print("[manual] shared scales from config:", out)
+PY
+  """
+}
+
+process HiCTileVizROI {
+  publishDir "${params.outdir}/${params.hic_viz_roi_outdir}/${sample_a}_vs_${sample_b}/${roi.name}_${chrom}", mode: 'copy'
+  cpus 4
+  memory '16 GB'
+  time '01:00:00'
+
+  input:
+    tuple val(roi), val(sample_a), val(sample_b), val(chrom),
+          path(origami_a,  stageAs: 'origami_a'),
+          path(prep_a,     stageAs: 'prep_a'),
+          path(pred_a,     stageAs: 'pred_a'),
+          path(origami_b,  stageAs: 'origami_b'),
+          path(prep_b,     stageAs: 'prep_b'),
+          path(pred_b,     stageAs: 'pred_b'),
+          path(diff_bw),
+          path(fp_a,       stageAs: 'fp_a.bw'),
+          path(fp_b,       stageAs: 'fp_b.bw'),
+          path(fp_diff_bw, stageAs: 'fp_diff.bw'),
+          path(peaks_bw_a, stageAs: 'peaks_a.bw'),
+          path(peaks_bw_b, stageAs: 'peaks_b.bw'),
+          path(shared_scales, stageAs: 'shared_scales.json')
+
+  output:
     path("viz_out"), emit: viz_out
 
   script:
-  def tile_size       = params.corigami_win as long
-  def roi_start       = params.hic_viz_roi_start_bp as long
-  def roi_end         = params.hic_viz_roi_end_bp as long
-  def tile_offset     = roi_start.intdiv(tile_size) * tile_size
-  def start_in_tile   = roi_start - tile_offset
-  def end_in_tile     = roi_end   - tile_offset
-  def roi_pattern     = "${params.hic_viz_roi_chrom}_${tile_offset}.npy"
-  def roi_tick        = params.hic_viz_roi_tick_mb ?: 0.025
+  def std_flag        = params.hic_viz_standardize_scales ? 'true' : 'false'
+  def win             = params.corigami_win as long
+  def roi_start       = roi.start_bp as long
+  def roi_end         = roi.end_bp as long
+  def roi_chrom       = roi.chrom
+  def roi_tick        = (roi.tick_mb ?: params.hic_viz_roi_tick_mb) ?: 0.025
   def track_bins_arg  = (params.hic_viz_roi_track_bins ?: 0).toLong() > 0 \
                         ? "--track-bins ${params.hic_viz_roi_track_bins}" : ""
   def sxs_arg         = params.hic_viz_also_side_by_side ? '--also-side-by-side' : ''
+  def qn_arg          = params.hic_viz_qn_matrices ? '--qn-matrices' : ''
+  def oe_arg          = params.hic_viz_oe ? '--hic-oe' : ''
+  def roi_cmap        = params.hic_viz_oe ? params.hic_viz_oe_cmap : params.hic_viz_cmap
+  // Gene track under the stacked matrices (side-by-side view). ROI carries the
+  // central gene's coordinates + strand; skipped if the ROI has no gene_start.
+  def gene_args       = (roi.gene_start && roi.gene_end) ?
+    "--gene-name '${roi.gene_name ?: roi.name}' " +
+    "--gene-start ${roi.gene_start} " +
+    "--gene-end ${roi.gene_end} " +
+    "--gene-strand ${roi.strand ?: '+'}" : ''
   """
   set -euo pipefail
+  # renderer-rev: 20260803b  (bump to force -resume to re-run this viz after
+  # editing HiC_CTCF_ATAC_Viz_v2.py, which Nextflow does not hash by itself)
   module load ${params.moduleLoad}
   mamba activate ${params.deeptools_mamba_environment}
 
@@ -1139,6 +1425,42 @@ process HiCTileVizROI {
   [[ -d "\$NPY_A" ]] || { echo "[error] missing \$NPY_A"; exit 1; }
   [[ -d "\$NPY_B" ]] || { echo "[error] missing \$NPY_B"; exit 1; }
 
+  # --- resolve the C-Origami tile that actually contains this ROI --------------
+  # Tiles are named <chrom>_<start>.npy. Interior tiles are butt-joined (start =
+  # multiple of the window), but the terminal tile is anchored to the chromosome
+  # END, so its start is NOT a multiple of the window. An ROI in that tail region
+  # (e.g. Ccr2 near the end of chr9) has no <chrom>_<multiple>.npy — the old exact
+  # filename guess missed it and produced an empty figure. Pick the tile with the
+  # largest start that still fully covers [roi_start, roi_end].
+  WIN=${win}
+  ROI_START=${roi_start}
+  ROI_END=${roi_end}
+  CHROM=${roi_chrom}
+
+  TILE_START=-1
+  TILE_FILE=""
+  for f in "\$NPY_A"/\${CHROM}_*.npy; do
+    [[ -e "\$f" ]] || continue
+    base=\$(basename "\$f")
+    s=\${base#\${CHROM}_}; s=\${s%.npy}
+    [[ "\$s" =~ ^[0-9]+\$ ]] || continue
+    if (( s <= ROI_START )) && (( s + WIN >= ROI_END )) && (( s > TILE_START )); then
+      TILE_START=\$s
+      TILE_FILE="\$base"
+    fi
+  done
+
+  if [[ -z "\$TILE_FILE" || "\$TILE_START" -lt 0 ]]; then
+    echo "[error] no C-Origami tile in \$NPY_A covers \${CHROM}:\${ROI_START}-\${ROI_END}" >&2
+    echo "[error] available \${CHROM} tiles:" >&2
+    ls "\$NPY_A"/\${CHROM}_*.npy >&2 || true
+    exit 1
+  fi
+
+  START_IN_TILE=\$(( ROI_START - TILE_START ))
+  END_IN_TILE=\$(( ROI_END - TILE_START ))
+  echo "[roi] \${CHROM}:\${ROI_START}-\${ROI_END} -> tile \${TILE_FILE} (tile start \${TILE_START}); within-tile \${START_IN_TILE}-\${END_IN_TILE}"
+
   FP_ARGS=""
   [[ -s "${fp_a}"       ]] && FP_ARGS+=\" --ctcf-fp-bw ${fp_a}\"
   [[ -s "${fp_b}"       ]] && FP_ARGS+=\" --ctcf-fp-bw-b ${fp_b}\"
@@ -1148,16 +1470,26 @@ process HiCTileVizROI {
   [[ -s "peaks_a.bw" ]] && PEAKS_ARGS+=" --peaks-bw peaks_a.bw"
   [[ -s "peaks_b.bw" ]] && PEAKS_ARGS+=" --peaks-bw-b peaks_b.bw"
 
+  # Cross-loci standardization: pull the one shared scale from the pre-pass and
+  # pin the Hi-C color range + side-by-side track/ΔATAC y-axes to it. Off (or a
+  # missing/placeholder file) => per-figure auto-scaling.
+  SCALE_ARGS=""
+  if [[ "${std_flag}" == "true" && -s "shared_scales.json" ]] && grep -q vmax shared_scales.json; then
+    read SC_VMIN SC_VMAX SC_AY SC_CY SC_DY < <(python3 -c "import json;d=json.load(open('shared_scales.json'));print(d['vmin'],d['vmax'],d['atac_ymax'],d['ctcf_ymax'],d['diff_absmax'])")
+    SCALE_ARGS="--vmin \$SC_VMIN --vmax \$SC_VMAX --fixed-atac-ymax \$SC_AY --fixed-ctcf-ymax \$SC_CY --fixed-diff-ylim \$SC_DY"
+    echo "[roi] standardized scales: \$SCALE_ARGS"
+  fi
+
   mkdir -p viz_out
 
   python3 ${params.hic_viz_script} \\
     --input "\$NPY_A" \\
     --input-b "\$NPY_B" \\
-    --pattern "${roi_pattern}" \\
+    --pattern "\$TILE_FILE" \\
     --tile-width-bp 2097152 \\
-    --start ${start_in_tile} \\
-    --end ${end_in_tile} \\
-    --cmap ${params.hic_viz_cmap} \\
+    --start \$START_IN_TILE \\
+    --end \$END_IN_TILE \\
+    --cmap ${roi_cmap} \\
     --label-a ${sample_a} --label-b ${sample_b} \\
     --ctcf-bw "\$CTCF_A" --atac-bw "\$ATAC_A" \\
     --ctcf-bw-b "\$CTCF_B" --atac-bw-b "\$ATAC_B" \\
@@ -1167,8 +1499,12 @@ process HiCTileVizROI {
     --atac-diff-bw "${diff_bw}" \\
     \${FP_ARGS} \${PEAKS_ARGS} \\
     ${track_bins_arg} \\
+    \${SCALE_ARGS} \\
     --workers ${task.cpus} --colorbar \\
     ${sxs_arg} \\
+    ${qn_arg} \\
+    ${oe_arg} \\
+    ${gene_args} \\
     --output viz_out
   """
 }
@@ -1216,6 +1552,104 @@ process HiCLaminaAB {
     --label "${sample}" \\
     ${gc_arg} ${lad_arg} ${roi_args} \\
     --output-dir lamina_out
+  """
+}
+
+// -----------------------------------------------------------------------
+// SOUNDNESS QC (1): insulation score + CTCF-boundary concordance.
+// Per (group, chrom): compute insulation from the predicted tiles, call TAD
+// boundaries, and test how often they sit on CTCF peaks vs chance. ROI windows
+// on this chromosome are passed through for zoom panels.
+// -----------------------------------------------------------------------
+
+process HiCInsulationCTCF {
+  publishDir "${params.outdir}/${params.insulation_ctcf_outdir}/${group}/${chrom}", mode: 'copy'
+  cpus 2
+  memory '16 GB'
+  time '01:00:00'
+
+  input:
+    tuple val(group), val(chrom),
+          path(origami_dir, stageAs: 'origami_in'),
+          path(pred_dir,    stageAs: 'pred_in')
+
+  output:
+    path("ins_out"), emit: ins_out
+
+  script:
+  def win        = params.corigami_win ?: 2097152
+  def rois_here  = (params.hic_viz_rois as List).findAll { (it.chrom as String) == (chrom as String) }
+  def roi_arg    = rois_here.collect { "${it.name}:${it.start_bp}:${it.end_bp}" }.join(',')
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+  mamba activate ${params.deeptools_mamba_environment}
+
+  NPY_DIR="origami_in/${group}/prediction/npy"
+  [[ -d "\$NPY_DIR" ]] || { echo "[error] missing \$NPY_DIR"; exit 1; }
+
+  # Locate the CTCF bigWig for this group (flat or nested under the predict dir).
+  resolve_bw() {
+    local dir="\$1" name="\$2"
+    local flat="\${dir}/\${name}"
+    [[ -f "\$flat" ]] && echo "\$flat" && return 0
+    local hit
+    hit=\$(find "\$dir" -maxdepth 3 -name "\$name" -print -quit 2>/dev/null || true)
+    [[ -n "\$hit" ]] && echo "\$hit" && return 0
+    echo ""
+  }
+  CTCF_BW=\$(resolve_bw "pred_in" "${group}${params.hic_viz_ctcf_suffix}")
+  CTCF_ARG=""
+  [[ -n "\$CTCF_BW" && -s "\$CTCF_BW" ]] && CTCF_ARG="--ctcf-bw \$CTCF_BW"
+
+  mkdir -p ins_out
+  python3 ${params.insulation_ctcf_script} \\
+    --input "\$NPY_DIR" \\
+    --chrom "${chrom}" \\
+    --tile-width-bp ${win} \\
+    --window-bp ${params.insulation_window_bp} \\
+    --maxdist-bp ${params.insulation_ctcf_maxdist_bp} \\
+    --label "${group}" \\
+    --rois "${roi_arg}" \\
+    \${CTCF_ARG} \\
+    --output-dir ins_out
+  """
+}
+
+// -----------------------------------------------------------------------
+// SOUNDNESS QC (2): contact distance-decay P(s). Per group, aggregate mean
+// contact vs genomic separation across every predicted tile (all chroms) and
+// plot log-log. CellTypeB is drawn blue, CellTypeA purple (matching the maps).
+// -----------------------------------------------------------------------
+
+process HiCDistanceDecay {
+  publishDir "${params.outdir}/${params.ps_decay_outdir}/${group}", mode: 'copy'
+  cpus 2
+  memory '16 GB'
+  time '02:00:00'
+
+  input:
+    tuple val(group), path(npy_dirs, stageAs: 'origami_*')
+
+  output:
+    path("ps_out"), emit: ps_out
+
+  script:
+  def win   = params.corigami_win ?: 2097152
+  def color = (group as String).contains('Lo') ? params.hic_viz_color_a : params.hic_viz_color_b
+  """
+  set -euo pipefail
+  module load ${params.moduleLoad}
+  mamba activate ${params.deeptools_mamba_environment}
+
+  mkdir -p ps_out
+  python3 ${params.ps_decay_script} \\
+    --input-dir . \\
+    --pattern '*.npy' \\
+    --tile-width-bp ${win} \\
+    --label "${group}" \\
+    --color "${color}" \\
+    --output-dir ps_out
   """
 }
 
@@ -1727,31 +2161,66 @@ workflow {
       tuple(s, row.Group.toString())
     }
 
-  // attach group to each filtered BAM
-  def bam_with_group = filtered_bam_ch
-    .join(group_map_ch, by: 0)                      // (sample, bam, group)
+  // attach group to each filtered BAM, KEEPING the sample id so we can
+  // downsample per-sample (see below) before merging.
+  def sample_bam_group_ch = filtered_bam_ch
+    .join(group_map_ch, by: 0)                       // (sample, bam, group)
+
+  // (group, bam) — RAW per-replicate filtered BAMs, grouped for the merge and
+  // reused UNCHANGED by the manuscript ATAC-browser viz (per-chrom RPKM). These
+  // must stay un-downsampled so that figure keeps reproducing the manuscript.
+  def bam_with_group = sample_bam_group_ch
     .map { sample, bam, group -> tuple(group, bam) } // (group, bam)
+  def grouped_bams = bam_with_group.groupTuple()     // (group, [raw filtered bams])
 
-  // group -> [bam1,bam2,bam3,bam4]
-  def grouped_bams = bam_with_group.groupTuple()
+  // ---- (1) PER-SAMPLE downsampling — feeds maxATAC / C-Origami only ----------
+  // The C-Origami/maxATAC authors recommend equalizing EACH sample's ATAC depth
+  // BEFORE maxATAC to remove sequencing-depth bias between samples (group-level
+  // total equalization alone left a systematic CellTypeB>high offset). Target =
+  // params.downsample_target_reads (fixed absolute, e.g. 10M usable reads).
+  // Samples with fewer usable reads pass through unchanged (no upsampling).
+  def bams_for_merge_ch
+  if (!params.run_downsample) {
+    log.info "[ds] run_downsample = false — merging RAW filtered BAMs (no downsampling)"
+    bams_for_merge_ch = grouped_bams
+  } else {
+    def per_sample_target = params.downsample_target_reads as long
+    log.info "[ds] per-sample downsample target = ${per_sample_target} usable reads " +
+             "(samples below this pass through unchanged)"
 
-  // merge replicates
-  MergeGroupBams(grouped_bams)
+    // count usable reads per SAMPLE
+    CountUsableReadsSample(sample_bam_group_ch.map { s, bam, g -> tuple(s, bam) })
+    def sample_reads_ch = CountUsableReadsSample.out.sample_reads_ch    // (sample, bam, reads)
+
+    def ds_sample_in_ch = sample_reads_ch
+      .map { s, bam, n -> tuple(s, bam, (n.toString().trim() as long), per_sample_target) }
+
+    DownsampleSampleBam(ds_sample_in_ch)               // (sample, sample_ds.bam)
+    // re-attach group, then group the downsampled BAMs for the merge
+    bams_for_merge_ch = DownsampleSampleBam.out.sample_ds_bam_ch
+      .join(group_map_ch, by: 0)                       // (sample, ds_bam, group)
+      .map { s, bam, g -> tuple(g, bam) }              // (group, ds_bam)
+      .groupTuple()                                    // (group, [ds bams])
+  }
+
+  // merge (downsampled, or raw when run_downsample=false) replicates per group
+  MergeGroupBams(bams_for_merge_ch)
   def merged_group_bam_ch = MergeGroupBams.out.merged_group_bam_ch  // (group, group.merged.bam)
 
-  // count usable reads per group bam
+  // count usable reads per MERGED group bam
   CountUsableReads(merged_group_bam_ch)
   def group_reads_ch = CountUsableReads.out.group_reads_ch          // (group, bam, reads)
 
+  // ---- (2) GROUP-total equalization — optional 2nd stage ---------------------
+  // maxATAC prepares the MERGED per-condition BAM, so even after per-sample
+  // downsampling the two conditions can differ in merged depth (unequal
+  // replicate counts / passthroughs — e.g. a half-depth rep kept as passthrough).
+  // Trim the larger merged group to the smaller so maxATAC sees identical depth
+  // per condition. Auto target = min merged reads across groups (manual override
+  // via params.group_downsample_reads still honored). Disable with
+  // run_group_equalize = false to use per-sample downsampling alone.
   def group_ds_bam_ch
-  if (!params.run_downsample) {
-    // Bypass: feed merged BAMs straight downstream.
-    log.info "[group-ds] run_downsample = false — skipping DownsampleGroupBam"
-    group_ds_bam_ch = merged_group_bam_ch
-  } else {
-    // Auto target = min across groups; manual target = params.group_downsample_reads
-    // (NOT capped at min — that was the old bug). Per-group, the downsampler still
-    // passes through any group with fewer reads than the target (no upsampling).
+  if (params.run_downsample && params.run_group_equalize) {
     def min_group_reads_ch = group_reads_ch
       .map { g, bam, n -> n as long }
       .reduce { a, b -> Math.min(a as long, b as long) }
@@ -1759,7 +2228,7 @@ workflow {
     def target_reads_ch = min_group_reads_ch.map { minN ->
       def manual = params.group_downsample_reads as long
       def tgt = manual > 0 ? manual : minN
-      log.info "[group-ds] min usable reads across groups = ${minN}; target = ${tgt} " +
+      log.info "[group-eq] min merged usable reads across groups = ${minN}; target = ${tgt} " +
                "(mode=${manual > 0 ? 'manual' : 'auto-min'})"
       return tgt
     }
@@ -1775,6 +2244,10 @@ workflow {
 
     DownsampleGroupBam(ds_in_ch)
     group_ds_bam_ch = DownsampleGroupBam.out.group_ds_bam_ch        // (group, group.group_ds.bam)
+  } else {
+    if (params.run_downsample)
+      log.info "[group-eq] run_group_equalize = false — feeding per-sample-downsampled merges straight to maxATAC"
+    group_ds_bam_ch = merged_group_bam_ch
   }
 
   // 2) maxATAC prepare
@@ -1893,8 +2366,14 @@ workflow {
 
   // groupTuple keeps samples_list and dirs_list in parallel order so the
   // averager can pair each staged rep_*/ with its originating sample name.
+  // NOTE: use combine(by:0), NOT join. origami_rep_ch emits (sample, chrom, dir)
+  // with each sample repeated once per chromosome (19x); group_map_ch emits each
+  // sample once. join treats keys as unique and pairs duplicates 1:1, silently
+  // dropping 18/19 chrom-items per sample — collapsing each 4-replicate WT group
+  // into single-replicate (group, chrom) tasks. combine(by:0) emits the full
+  // cross product for the matching key, tagging every chrom-item with its group.
   def origami_avg_in_ch = origami_rep_ch
-    .join(group_map_ch, by: 0)                                       // (sample, chrom, dir, group)
+    .combine(group_map_ch, by: 0)                                   // (sample, chrom, dir, group)
     .map { sample, chrom, dir, group -> tuple(group, chrom, sample, dir) }
     .groupTuple(by: [0, 1])                                          // (group, chrom, [samples], [dirs])
 
@@ -1906,6 +2385,25 @@ workflow {
     def lamina_chrom = (params.lamina_ab_chrom ?: params.hic_viz_roi_chrom) as String
     def lamina_in = origami_avg_ch.filter { g, c, o -> c == lamina_chrom }
     HiCLaminaAB(lamina_in)
+  }
+
+  // ── Biological-soundness QC: insulation/CTCF concordance + P(s) decay ──
+  if (params.run_insulation_ctcf) {
+    def qc_viz_chroms = (params.hic_viz_chrom as String).split(',').collect { it.trim() } as Set
+    // (group, chrom, origami_dir) ⋈ (group, chrom, prep_dir, pred_dir) → keep ROI chroms
+    def ins_in = origami_avg_ch
+      .join(pred_ch, by: [0, 1])
+      .filter { g, c, orig, prep, pred -> qc_viz_chroms.contains(c as String) }
+      .map    { g, c, orig, prep, pred -> tuple(g, c, orig, pred) }
+    HiCInsulationCTCF(ins_in)
+  }
+
+  if (params.run_ps_decay) {
+    // Aggregate P(s) across ALL predicted chromosomes per group.
+    def ps_in = origami_avg_ch
+      .map { g, c, orig -> tuple(g, orig) }
+      .groupTuple()
+    HiCDistanceDecay(ps_in)
   }
 
   if (params.run_hic_tile_viz) {
@@ -1955,8 +2453,11 @@ workflow {
   
     // join bundle with a_keyed by sample => flattened tuple:
     // (sample, chrom, orig, prep, pred, pid, a, b)
+    // combine(by:0), NOT join: bundle repeats each group key once per chrom (19x)
+    // while a_keyed has it once per pair, so join would collapse to a single chrom
+    // and compare_in (joined on (pair,chrom)) would come up empty — no heatmaps.
     def A_side = bundle
-      .join(a_keyed, by: 0)
+      .combine(a_keyed, by: 0)
       .map { s, chrom, orig, prep, pred, pid, a, b ->
         tuple(pid, a, b, chrom, orig, prep, pred)
       }
@@ -1965,7 +2466,7 @@ workflow {
     def b_keyed = pairs_ch.map { pid, a, b -> tuple(b, pid, a, b) }  // key = b
   
     def B_side = bundle
-      .join(b_keyed, by: 0)
+      .combine(b_keyed, by: 0)                                  // combine(by:0), not join — see A_side
       .map { s, chrom, orig, prep, pred, pid, a, b ->
         tuple(pid, a, b, chrom, orig, prep, pred)
       }
@@ -2056,11 +2557,40 @@ workflow {
     HiCTileVizCompare(compare_with_peaks)
 
     if (params.run_hic_viz_roi) {
+      // Fan out over every ROI in params.hic_viz_rois. Each ROI keeps only the
+      // compare row whose chromosome matches it, then the ROI map is prepended so
+      // HiCTileVizROI can derive the tile/window from roi.chrom/start_bp/end_bp.
+      def roi_list_ch = Channel.fromList(params.hic_viz_rois as List)
       def roi_compare = compare_with_peaks
-        .filter { a, b, chrom, oA, pA, prA, oB, pB, prB, diff, fpA, fpB, fpDiff, pkA, pkB ->
-          chrom == (params.hic_viz_roi_chrom as String)
+        .combine(roi_list_ch)
+        .filter { a, b, chrom, oA, pA, prA, oB, pB, prB, diff, fpA, fpB, fpDiff, pkA, pkB, roi ->
+          chrom == (roi.chrom as String)
         }
-      HiCTileVizROI(roi_compare)
+        .map { a, b, chrom, oA, pA, prA, oB, pB, prB, diff, fpA, fpB, fpDiff, pkA, pkB, roi ->
+          tuple(roi, a, b, chrom, oA, pA, prA, oB, pB, prB, diff, fpA, fpB, fpDiff, pkA, pkB)
+        }
+
+      if (params.hic_viz_standardize_scales) {
+        // The shared scale can come from two sources; both emit the same
+        // shared_scales.json contract that combine() broadcasts onto every ROI
+        // row (appended as the 17th tuple element).
+        def shared_ch
+        if (params.hic_viz_manual_scales) {
+          // Manual: take vmin/vmax + track ceilings straight from the config,
+          // skipping the scan/reduce auto-max entirely (nothing to measure).
+          shared_ch = HiCScaleManual(Channel.value('manual')).shared
+        } else {
+          // Auto: measure each ROI's scale, then reduce to one shared scale.
+          def scan_scales_ch = HiCROIScaleScan(roi_compare)
+          shared_ch          = HiCROIScaleReduce(scan_scales_ch.scales.collect()).shared
+        }
+        HiCTileVizROI(roi_compare.combine(shared_ch))
+      } else {
+        // No standardization: append a placeholder so the input arity matches;
+        // the process skips SCALE_ARGS when the file is the empty placeholder.
+        def no_scales = file("${projectDir}/assets/NO_SCALES.json")
+        HiCTileVizROI(roi_compare.combine(Channel.value(no_scales)))
+      }
     }
   }
 
@@ -2100,11 +2630,15 @@ workflow {
 
       // BigwigCompareReplicate for replicate ATAC log2 ratio tracks
       // (separate process name required — Nextflow 25+ forbids calling the same process twice)
+      // combine(by:0), NOT join: prep_rep_ch has each sample once, but a sample
+      // appears as 'a' (or 'b') in multiple within-group pairs, so join keeps only
+      // one pair per sample — capping BigwigCompareReplicate at a handful of pairs
+      // instead of all C(n,2). combine broadcasts each sample's prep to every pair.
       def rep_bwc_a_ch = prep_rep_ch
-        .join(rep_pairs_ch.map { pid, a, b -> tuple(a, b) }, by: 0)
+        .combine(rep_pairs_ch.map { pid, a, b -> tuple(a, b) }, by: 0)
         .map { a, prep_a, b -> tuple(a, b, prep_a) }
       def rep_bwc_b_ch = prep_rep_ch
-        .join(rep_pairs_ch.map { pid, a, b -> tuple(b, a) }, by: 0)
+        .combine(rep_pairs_ch.map { pid, a, b -> tuple(b, a) }, by: 0)
         .map { b, prep_b, a -> tuple(a, b, prep_b) }
       def rep_pair_preps_ch = rep_bwc_a_ch
         .join(rep_bwc_b_ch, by: [0, 1])
@@ -2116,13 +2650,17 @@ workflow {
       def rep_a_keyed = rep_pairs_ch.map { pid, a, b -> tuple(a, pid, a, b) }
       def rep_b_keyed = rep_pairs_ch.map { pid, a, b -> tuple(b, pid, a, b) }
 
+      // combine(by:0), NOT join — same reason as the group-level A_side/B_side:
+      // bundle_rep repeats each sample key once per chrom, and a sample appears in
+      // multiple within-group pairs, so join would collapse the cross product and
+      // rep_compare_in would be empty (this is why the replicate viz never ran).
       def rep_A_side = bundle_rep
-        .join(rep_a_keyed, by: 0)
+        .combine(rep_a_keyed, by: 0)
         .map { s, chrom, orig, prep, pred, pid, a, b ->
           tuple(pid, a, b, chrom, orig, prep, pred)
         }
       def rep_B_side = bundle_rep
-        .join(rep_b_keyed, by: 0)
+        .combine(rep_b_keyed, by: 0)
         .map { s, chrom, orig, prep, pred, pid, a, b ->
           tuple(pid, a, b, chrom, orig, prep, pred)
         }
